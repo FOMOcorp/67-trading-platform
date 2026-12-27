@@ -33,10 +33,11 @@ ERRORS = Counter("tg_errors_total", "Ошибки по этапам", ["stage"])
 DB_SIZE = Gauge("tg_db_size_bytes", "Размер файла SQLite вместе с WAL")
 
 
-def start(port: int, db_path: Path, is_connected) -> None:
+def start(port: int, db_path: Path | None, is_connected) -> None:
     start_http_server(port)
     CONNECTED.set_function(lambda: float(is_connected()))
-    DB_SIZE.set_function(lambda: _size(db_path) + _size(db_path.with_name(db_path.name + "-wal")))
+    if db_path is not None:
+        DB_SIZE.set_function(lambda: _size(db_path) + _size(db_path.with_name(db_path.name + "-wal")))
 
 
 def _size(path: Path) -> int:

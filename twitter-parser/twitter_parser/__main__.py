@@ -1,5 +1,5 @@
 """
-Парсер постов Twitter/X-аккаунтов через twitterapi.io с сохранением в SQLite.
+Парсер постов Twitter/X-аккаунтов через twitterapi.io с сохранением в SQLite или PostgreSQL.
 
 Команды:
     python -m twitter_parser         # новые твиты каждые POLL_SECONDS + фоновая загрузка истории (по умолчанию)
@@ -55,10 +55,10 @@ def history_step(api: TwitterApi, storage: Storage, cfg: Config, cutoff, turn: i
 
 
 def cmd_run(cfg: Config) -> None:
-    storage = Storage(cfg.db_path)
+    storage = Storage(cfg.db_path, cfg.database_url)
     api = TwitterApi(cfg.api_key, cfg.proxy_url)
     if cfg.metrics_port:
-        metrics.start(cfg.metrics_port, cfg.db_path)
+        metrics.start(cfg.metrics_port, None if cfg.database_url else cfg.db_path)
         log.info("метрики: http://0.0.0.0:%d/metrics", cfg.metrics_port)
     metrics.TRACKED_ACCOUNTS.set(len(cfg.accounts))
 
@@ -66,7 +66,7 @@ def cmd_run(cfg: Config) -> None:
     log.info("аккаунты: %s; опрос каждые %d с; история: %s; база: %s",
              ", ".join(f"@{a}" for a in cfg.accounts), cfg.poll_seconds,
              "выключена" if not cfg.history_days else "вся" if cutoff is None else f"с {cutoff:%Y-%m-%d}",
-             cfg.db_path)
+             "PostgreSQL" if cfg.database_url else cfg.db_path)
     next_poll, turn = 0.0, 0
     try:
         while True:
@@ -85,10 +85,10 @@ def cmd_run(cfg: Config) -> None:
 
 
 def cmd_stats(cfg: Config) -> None:
-    storage = Storage(cfg.db_path)
+    storage = Storage(cfg.db_path, cfg.database_url)
     cutoff = history_cutoff(cfg.history_days) if cfg.history_days else None
     try:
-        print(f"База {cfg.db_path}")
+        print(f"База {'PostgreSQL' if cfg.database_url else cfg.db_path}")
         for account in cfg.accounts:
             state = storage.history_state(account)
             oldest = f"{state['cursor_time']:%Y-%m-%d}" if state["cursor_time"] else "-"

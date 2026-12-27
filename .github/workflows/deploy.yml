@@ -29,6 +29,7 @@ jobs:
     env:
       # фиксированное имя проекта: контейнеры не зависят от пути рабочей директории раннера
       COMPOSE_PROJECT_NAME: trading-platform
+      POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
       METRICS_BIND: ${{ vars.METRICS_BIND || '127.0.0.1' }}
       # значение по умолчанию совпадает с docker-compose.yml
       TG_SESSION_DIR: ${{ vars.TG_SESSION_DIR || secrets.TG_SESSION_DIR || '/opt/67-trading-secrets/telegram-parser' }}
@@ -40,6 +41,13 @@ jobs:
       PROXY_URL: ${{ secrets.PROXY_URL || vars.PROXY_URL }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check database secret
+        run: |
+          if [ -z "$POSTGRES_PASSWORD" ]; then
+            echo "::error::Добавьте секрет POSTGRES_PASSWORD в окружение production"
+            exit 1
+          fi
 
       # TG_API_ID и TG_API_HASH не хранятся в GitHub: они берутся из окружения
       # процесса раннера на сервере (см. README)
@@ -54,7 +62,6 @@ jobs:
             echo "::error::TG_API_ID и TG_API_HASH не заданы в окружении раннера (см. README)"
             exit 1
           fi
-          # docker compose читает env_file всех сервисов, поэтому файл нужен всегда
           umask 077
           for name in TG_API_ID TG_API_HASH PROXY_URL TG_FOLDER HISTORY_DAYS HISTORY_DELAY_SECONDS LOG_LEVEL; do
             printf '%s=%s\n' "$name" "${!name}"

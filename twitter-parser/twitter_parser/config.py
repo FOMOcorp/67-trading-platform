@@ -26,6 +26,7 @@ class Config:
     history_delay_seconds: float
     metrics_port: int
     log_level: str
+    database_url: str | None = None
 
 
 def _required(env: dict, name: str) -> str:
@@ -97,6 +98,7 @@ def load_config(env: dict | None = None) -> Config:
         history_delay_seconds=_float(env, "HISTORY_DELAY_SECONDS", 1),
         metrics_port=_int(env, "METRICS_PORT", 9103),
         log_level=env.get("LOG_LEVEL", "").strip().upper() or "INFO",
+        database_url=env.get("DATABASE_URL", "").strip() or None,
     )
     if cfg.poll_seconds < 60:
         raise ConfigError("POLL_SECONDS должна быть не меньше 60")

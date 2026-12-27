@@ -7,6 +7,7 @@ license = { text = "MIT" }
 requires-python = ">=3.10"
 dependencies = [
     "prometheus-client>=0.20",
+    "psycopg[binary]>=3.2,<4",
     "python-socks[asyncio]>=2.5",
     "websockets>=15.0",
 ]
