@@ -1,12 +1,13 @@
 [project]
 name = "telegram-parser"
 version = "0.1.0"
-description = "Парсер новых сообщений из Telegram-каналов и групп папки crypto через user API (Telethon) с сохранением в SQLite"
+description = "Парсер Telegram-каналов и групп через Telethon с сохранением в SQLite или PostgreSQL"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
 dependencies = [
     "prometheus-client>=0.20",
+    "psycopg[binary]>=3.2,<4",
     "python-socks[asyncio]>=2.5",
     "telethon>=1.40",
 ]

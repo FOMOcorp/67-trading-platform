@@ -25,3 +25,127 @@
 6. Добавление нейронных сетей, сравнение с другими решениями.
 7. Финальные доработки.
 
+## Парсеры и PostgreSQL
+
+В корне проекта скопируйте `.env.example` в `.env` и задайте
+`POSTGRES_PASSWORD`. Заполните отдельные `.env` парсеров Telegram и
+Twitter по их примерам. Для первого входа в Telegram используйте команду
+`docker compose run --rm telegram-parser login`.
+
+```bash
+docker compose up -d --build
+```
+
+Для запуска базы и одного парсера укажите имя сервиса, например
+`docker compose up -d --build lighter-price-parser`. PostgreSQL доступен
+другим контейнерам по адресу `postgres:5432`. Данные сохраняются в томе
+`postgres_data`. Парсеры создают свои схемы и таблицы при первом подключении.
+
+| Таблица | Данные |
+|---|---|
+| `telegram.messages` | Сообщения, время публикации `date` и время сохранения `received_at` |
+| `twitter.tweets` | Твиты, время публикации `created_at` и время сохранения `received_at` |
+| `lighter.prices` | Котировки, сеть, символ и время получения `ts_utc` |
+
+Курсоры загрузки истории хранятся в `telegram.history_state` и
+`twitter.history_state`. Команда для открытия SQL-консоли
+
+```bash
+docker compose exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+```
+
+Этот запрос показывает последние котировки BTC.
+
+```sql
+SELECT ts_utc, best_bid_price, best_ask_price
+FROM lighter.prices
+WHERE network = 'mainnet' AND symbol = 'BTC'
+ORDER BY ts_utc DESC
+LIMIT 10;
+```
+
+При запуске вне Compose задайте `DATABASE_URL` для записи в PostgreSQL.
+Без этой переменной Telegram и Twitter используют SQLite, а Lighter
+поддерживает прежний вывод и `--csv`. Переключение на PostgreSQL
+начинает запись в новую базу. Старые SQLite и CSV остаются на диске,
+автоматического импорта нет. На пустой базе Twitter загружает историю по
+`HISTORY_DAYS`. Для запуска только текущего сбора задайте `HISTORY_DAYS=0`.
+В GitHub Actions для деплоя добавьте
+`POSTGRES_PASSWORD` в секреты окружения `production`.
+
+## Четырёхчасовые признаки новостей
+
+Сервис `news-features` читает посты из `telegram.messages` и `twitter.tweets`,
+оценивает каждый непустой текст дообученным CryptoBERT и сохраняет три
+счётчика в `features.news_sentiment_4h`. По умолчанию для сборки берётся
+локальный `best_model` из предыдущего обучения. Для другого чекпоинта
+укажите `NEWS_MODEL_DIR` и его версию `NEWS_MODEL_VERSION` в корневом `.env`.
+
+Если парсеры уже работают, запустите сервис и запросите последний результат.
+
+```bash
+docker compose --profile ml up -d --build news-features
+curl -fsS http://127.0.0.1:8001/features/latest
+```
+
+Для запуска вместе с парсерами укажите сервисы
+`news-features telegram-parser twitter-parser`. Swagger доступен по адресу
+`http://127.0.0.1:8001/docs`. Другие контейнеры могут обращаться к
+`http://news-features:8001`. Для конкретного среза используйте
+`GET /features?window_end=<время ISO 8601 с часовым поясом>`.
+
+Окна закрываются в 00:00, 04:00, 08:00, 12:00, 16:00 и 20:00 UTC. Учитываются
+публикации за `[window_start, window_end)`, которые уже были сохранены к
+`window_end`. Поздние публикации и загрузки истории не меняют готовый срез.
+При первом запуске обрабатывается последнее закрытое окно, а при перезапуске
+догоняются окна после последнего сохранённого. Пока таблицы парсеров недоступны,
+сервис повторяет попытку. До записи результата API возвращает `404`.
+
+## FastAPI для прогноза BTCUSDT
+
+`catboost-api` загружает `btc_catboost_15m_log.cbm` из артефактов эксперимента
+с новостями. `POST /forward` принимает `as_of` и 32 рассчитанных рыночных
+признака варианта с лог-доходностями. Три новостных признака сервис запрашивает
+у `news-features` на том же срезе. Для прогноза в 12:00 UTC это посты с
+упоминанием BTC или Bitcoin за `[07:55, 11:55)`, которые уже были доступны
+в базе к 12:00. Результат возвращается как лог-доходность за 15 минут,
+умноженная на 100, вместе с направлением и ID записи в PostgreSQL.
+
+Заполните `POSTGRES_PASSWORD`, `CATBOOST_ADMIN_PASSWORD` и
+`CATBOOST_JWT_SECRET` в корневом `.env`. Ключ для JWT можно сгенерировать
+командой `openssl rand -hex 32`. При работающих парсерах запустите API.
+
+```bash
+docker compose --profile ml up -d --build catboost-api
+curl -fsS http://127.0.0.1:8000/health
+curl -fsS -H 'Content-Type: application/json' \
+  --data-binary @catboost-api/examples/forward.json http://127.0.0.1:8000/forward
+```
+
+Для старта всех сервисов вместе с парсерами используйте
+`docker compose --profile ml up -d --build`. Пример JSON содержит рыночные
+признаки одного исторического среза из ноутбука. Для текущего прогноза
+передавайте рассчитанные признаки для соответствующего `as_of`.
+
+Документация доступна по адресу `http://127.0.0.1:8000/docs`. Для чтения
+`GET /history` авторизуйтесь как `admin` или `viewer`, если задан
+`CATBOOST_VIEWER_PASSWORD`. Запись через `DELETE /history?prediction_id=...`
+может удалить только `admin`. Получить токен вне Swagger можно так, передав
+пароль из своего окружения.
+
+```bash
+curl -fsS --data-urlencode 'username=admin' \
+  --data-urlencode "password=$CATBOOST_ADMIN_PASSWORD" http://127.0.0.1:8000/auth/token
+```
+
+`GET /stats` показывает общее число вызовов `/forward`, число ошибок и
+задержку p50/p95. Миграции Alembic применяются при запуске контейнеров.
+После изменения пути к артефактам `CATBOOST_ARTIFACT_DIR` пересоберите сервис.
+
+Проверки из каталога `catboost-api`
+
+```bash
+uv run --locked ruff check .
+uv run --locked mypy
+uv run --locked pytest
+```

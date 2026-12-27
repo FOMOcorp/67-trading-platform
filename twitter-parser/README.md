@@ -1,7 +1,7 @@
 # twitter-parser
 
 Собирает посты Twitter/X-аккаунтов из списка `TW_ACCOUNTS` через [twitterapi.io](https://twitterapi.io)
-и пишет их в локальную SQLite. Аккаунт X и OAuth не нужны — только ключ twitterapi.io.
+и пишет их в PostgreSQL или SQLite. Аккаунт X и OAuth не нужны — только ключ twitterapi.io.
 
 Парсер делает две вещи:
 
@@ -38,7 +38,8 @@ cp .env.example .env    # TWITTERAPI_IO_KEY и TW_ACCOUNTS
 | `TWITTERAPI_IO_KEY` | — | ключ API, обязателен |
 | `TW_ACCOUNTS` | — | аккаунты через запятую, `@` можно не писать |
 | `PROXY_URL` | — | `socks5://…` или `http://…`, пусто — без прокси |
-| `DB_PATH` | `data/tweets.db` | путь к базе |
+| `DATABASE_URL` | — | строка подключения к PostgreSQL. В Compose задаётся автоматически |
+| `DB_PATH` | `data/tweets.db` | файл SQLite при запуске без `DATABASE_URL` |
 | `INCLUDE_REPLIES` | `false` | сохранять ответы аккаунта другим пользователям |
 | `POLL_SECONDS` | `300` | интервал проверки новых твитов, минимум 60 |
 | `POLL_MAX_PAGES` | `10` | максимум страниц новых твитов за одну проверку |
@@ -56,8 +57,8 @@ cp .env.example .env    # TWITTERAPI_IO_KEY и TW_ACCOUNTS
 
 ```bash
 uv sync
-uv run python -m twitter_parser          # опрос + история, Ctrl+C — остановить
-uv run python -m twitter_parser stats    # сколько твитов сохранено по аккаунтам
+uv run --env-file .env python -m twitter_parser        # опрос + история
+uv run --env-file .env python -m twitter_parser stats  # статистика по аккаунтам
 ```
 
 В Docker (из корня репозитория):
@@ -75,7 +76,8 @@ uv run --group dev pytest
 
 ## База
 
-Таблица `tweets`, ключ — `tweet_id`. Повторно один твит не сохраняется.
+Таблица `twitter.tweets` в PostgreSQL или `tweets` в SQLite. Ключ —
+`tweet_id`. Повторно один твит не сохраняется.
 
 | Колонка | Описание |
 | --- | --- |
@@ -90,7 +92,8 @@ uv run --group dev pytest
 | `raw` | полный JSON твита из API: медиа, ссылки, хэштеги, вложенные твиты |
 | `received_at` | когда сохранён |
 
-Таблица `history_state` — докуда догружена история каждого аккаунта.
+Таблица `twitter.history_state` в PostgreSQL или `history_state` в SQLite
+хранит позицию загрузки истории каждого аккаунта.
 
 ```bash
 sqlite3 data/tweets.db "SELECT account, created_at, text FROM tweets ORDER BY created_at DESC LIMIT 10"
@@ -111,7 +114,7 @@ sqlite3 data/tweets.db "SELECT account, created_at, text FROM tweets ORDER BY cr
 | `tw_history_oldest_tweet_timestamp_seconds{account}` | докуда догружена история |
 | `tw_api_requests_total{status}` | запросы к API по HTTP-статусу (`network` — ошибка сети) |
 | `tw_errors_total{stage}` | ошибки: `poll`, `history` |
-| `tw_db_size_bytes` | размер базы вместе с WAL |
+| `tw_db_size_bytes` | размер SQLite вместе с WAL в режиме SQLite |
 
 ## Ошибки
 

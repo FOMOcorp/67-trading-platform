@@ -2,7 +2,7 @@
 
 Парсер новых сообщений из Telegram-каналов и групп, которые лежат в папке `crypto`
 вашего аккаунта. Работает через user API (MTProto, [Telethon](https://docs.telethon.dev))
-и пишет каждое сообщение в локальную SQLite.
+и пишет сообщения в PostgreSQL или SQLite.
 
 Состав папки перечитывается раз в 5 минут: если добавить канал или группу в папку
 в Telegram, парсер подхватит его без перезапуска.
@@ -39,7 +39,9 @@ docker compose up -d --build telegram-parser
 docker compose logs -f telegram-parser
 ```
 
-База лежит на хосте в `/opt/67-trading-data/telegram-parser/messages.db`.
+В Compose сообщения пишутся в `telegram.messages`, курсоры истории — в
+`telegram.history_state`. Настройки базы находятся в
+[корневом README](../README.md#парсеры-и-postgresql).
 Сессия хранится отдельно: `$TG_SESSION_DIR/telegram.session`, по умолчанию
 `/opt/67-trading-secrets/telegram-parser/telegram.session`. `TG_SESSION_DIR` задаётся
 в `.env` в корне репозитория или в переменных GitHub для деплоя.
@@ -86,7 +88,8 @@ docker compose build --build-arg HTTPS_PROXY=http://host:3128
 | `TG_FOLDER` | `crypto` | название папки, без учёта регистра |
 | `PROXY_URL` | — | прокси, см. выше |
 | `TG_SESSION_PATH` | `data/telegram.session` | файл сессии |
-| `DB_PATH` | `data/messages.db` | файл SQLite |
+| `DATABASE_URL` | — | строка подключения к PostgreSQL. В Compose задаётся автоматически |
+| `DB_PATH` | `data/messages.db` | файл SQLite при запуске без `DATABASE_URL` |
 | `FOLDER_REFRESH_SECONDS` | `300` | как часто перечитывать папку |
 | `CATCHUP_LIMIT` | `500` | сколько пропущенных сообщений на чат добирать после перезапуска |
 | `HISTORY_DAYS` | `90` | глубина загрузки истории в днях; `0` — не грузить, `-1` — вся история |
@@ -171,7 +174,7 @@ sqlite3 data/messages.db "SELECT date, chat_title, sender_name, substr(text, 1, 
 | `tg_history_oldest_message_timestamp_seconds{chat}` | докуда догружена история чата |
 | `tg_flood_waits_total`, `tg_flood_wait_seconds_total` | FloodWait от Telegram: если растёт, увеличьте `HISTORY_DELAY_SECONDS` |
 | `tg_errors_total{stage}` | ошибки обновления папки и загрузки истории |
-| `tg_db_size_bytes` | размер SQLite вместе с WAL |
+| `tg_db_size_bytes` | размер SQLite вместе с WAL в режиме SQLite |
 
 Пример алерта: `time() - tg_last_message_timestamp_seconds > 3600`
 (порог зависит от того, как часто пишут ваши каналы).

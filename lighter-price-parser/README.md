@@ -4,7 +4,7 @@
 
 | Скрипт | Что делает |
 | --- | --- |
-| `parser.py` | цены в реальном времени: подключается к публичному WebSocket, подписывается на `market_stats/all` и при каждом изменении цены выводит или пишет в CSV mark, index, last trade и лучшие bid/ask |
+| `parser.py` | цены в реальном времени из WebSocket `market_stats/all`. Поддерживает вывод, CSV и PostgreSQL |
 | [`candles.py`](#исторические-свечи-ohlcv-candlespy) | разовая выгрузка исторических свечей OHLCV за любой период в CSV, для EDA |
 
 Ключи, аккаунт и авторизация не нужны: рыночные данные Lighter публичные.
@@ -33,7 +33,7 @@ uv run candles.py -m ETH -r 1h -s 2025-10-01 -o eth_1h.csv
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
-pip install "websockets>=14.0"
+pip install "websockets>=15.0" "python-socks[asyncio]>=2.5" "prometheus-client>=0.20" "psycopg[binary]>=3.2,<4"
 python parser.py -s ETH BTC
 ```
 </details>
@@ -112,7 +112,8 @@ API возвращает свечи с `start <= t < end`, но не больш�
 ## Запуск в Docker
 
 Парсер входит в общий `docker-compose.yml` в корне репозитория. Он пишет все рынки
-в `/opt/67-trading-data/lighter/prices.csv` на хосте:
+в `lighter.prices` и в `/opt/67-trading-data/lighter/prices.csv` на хосте.
+PostgreSQL запускается как зависимость. [Настройка базы](../README.md#парсеры-и-postgresql)
 
 ```bash
 docker compose up -d --build lighter-price-parser
@@ -143,6 +144,7 @@ uv run parser.py --testnet               # тестовая сеть
 | --- | --- |
 | `-s, --symbols` | фильтр по символам (`ETH BTC SOL`) |
 | `--csv FILE` | дописывать изменения в CSV-файл |
+| `--database-url URL` | писать изменения цен в PostgreSQL. По умолчанию берётся из `DATABASE_URL` |
 | `--once` | получить один снимок и выйти |
 | `--testnet` | подключиться к testnet |
 | `--no-readonly` | отключить read-only подключение (см. ниже) |

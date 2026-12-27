@@ -1,15 +1,22 @@
-"""Full FinBERT fine-tuning. Install dependencies, edit CONFIG, then run this file.
+"""Fine-tune FinBERT on labeled crypto texts.
 
 pip install "transformers>=4.46,<5" "accelerate>=0.26,<2" torch pandas scikit-learn matplotlib
-python train_crypto_bert.py
-In Jupyter: %run train_crypto_bert.py
+python ml_tasks/train_crypto_bert.py --dataset data/deepseek_labels_all.csv
 """
 
-# ======================== CONFIG: EDIT HERE ========================
-DATASET_PATH = r"C:\Users\aweso\Desktop\project\ml_tasks\deepseek_labels_all.csv"
-MODEL_PATH = r"C:\Users\aweso\Desktop\project\ml_tasks\models\finbert"  # HF ID or local model folder
-TOKENIZER_PATH = MODEL_PATH     # HF ID or local tokenizer folder
-OUTPUT_ROOT = r"C:\Users\aweso\Desktop\project\ml_tasks\bert_runs"
+import argparse
+import inspect
+import json
+import re
+import sys
+from datetime import datetime
+from pathlib import Path
+
+# ======================== CONFIG ===================================
+PROJECT = Path(__file__).resolve().parents[1]
+DATASET_PATH = PROJECT / "data/deepseek_labels_all.csv"
+MODEL_PATH = "ProsusAI/finbert"
+OUTPUT_ROOT = PROJECT / "ml_tasks/results/crypto_bert"
 RUN_NAME = None                 # None -> new timestamped directory
 TEXT_COLUMN = "text"
 LABEL_COLUMN = "llm_label"
@@ -37,7 +44,7 @@ ADAM_BETA2 = 0.999
 ADAM_EPSILON = 1e-8
 MAX_GRAD_NORM = 1.0
 CLASS_WEIGHTS = False           # calculated from TRAIN only
-PRECISION = "auto"             # auto / bf16 / fp16 / fp32; CPU -> fp32
+PRECISION = "auto"             # auto uses mixed precision on CUDA and FP32 on CPU/MPS
 GRADIENT_CHECKPOINTING = False
 FULL_DETERMINISM = False        # may be slower / reject nondeterministic ops
 
@@ -49,15 +56,9 @@ EARLY_STOPPING_THRESHOLD = 0.0
 SAVE_TOTAL_LIMIT = 2
 NUM_WORKERS = 0                # portable Windows/Jupyter default
 RESUME_FROM_CHECKPOINT = None   # exact checkpoint directory, or None
-SHOW_PLOTS = True               # False for a headless server
+SHOW_PLOTS = False
 PLOT_DPI = 150
 # ==================================================================
-
-import inspect
-import json
-import re
-from datetime import datetime
-from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -81,13 +82,13 @@ def write_json(path, data):
                                    default=str), encoding="utf-8")
 
 
-def load_and_split():
+def load_and_split(dataset_path=DATASET_PATH):
     if len(set(LABELS)) != 3:
         raise ValueError("LABELS must contain three distinct labels")
     if not (0 < VALIDATION_FRACTION < 1 and 0 < TEST_FRACTION < 1
             and VALIDATION_FRACTION + TEST_FRACTION < 1):
         raise ValueError("Invalid validation/test fractions")
-    df = pd.read_csv(DATASET_PATH, encoding=CSV_ENCODING, keep_default_na=False)
+    df = pd.read_csv(dataset_path, encoding=CSV_ENCODING, keep_default_na=False)
     missing = {TEXT_COLUMN, LABEL_COLUMN} - set(df.columns)
     if missing:
         raise ValueError(f"Missing columns: {missing}")
@@ -224,28 +225,84 @@ def plot_history(history, output):
     return fig
 
 
+def evaluate_test(trainer, test_dataset, test_frame, majority, output):
+    # Length grouping is useful for training. Prediction rows must follow test_frame.
+    trainer.args.group_by_length = False
+    result = trainer.predict(test_dataset, metric_key_prefix="test")
+    if not np.array_equal(result.label_ids, test_dataset.labels):
+        raise RuntimeError("Test predictions do not match the dataset row order")
+    logits = result.predictions[0] if isinstance(result.predictions, tuple) else result.predictions
+    probabilities = torch.softmax(torch.as_tensor(logits, dtype=torch.float32), dim=-1).numpy()
+    predicted = probabilities.argmax(axis=-1)
+    print("\nTEST: best checkpoint selected by validation macro-F1")
+    print(classification_report(result.label_ids, predicted, labels=range(len(LABELS)),
+                                target_names=LABELS, digits=4, zero_division=0))
+    baseline = np.full(len(result.label_ids), LABELS.index(majority))
+    baseline_f1 = precision_recall_fscore_support(result.label_ids, baseline,
+                   labels=range(len(LABELS)), average="macro", zero_division=0)[2]
+    write_json(output / "test_metrics.json", {**result.metrics,
+        "majority_baseline_accuracy": accuracy_score(result.label_ids, baseline),
+        "majority_baseline_macro_f1": baseline_f1})
+    write_json(output / "test_classification_report.json", classification_report(
+        result.label_ids, predicted, labels=range(len(LABELS)), target_names=LABELS,
+        output_dict=True, zero_division=0))
+    exported = test_frame.drop(columns="group").copy()
+    exported["predicted_label"] = [LABELS[i] for i in predicted]
+    for i, label in enumerate(LABELS):
+        exported[f"p_{label}"] = probabilities[:, i]
+    exported.to_csv(output / "test_predictions.csv", index=False, encoding=CSV_ENCODING)
+    matrix = confusion_matrix(result.label_ids, predicted, labels=range(len(LABELS)))
+    pd.DataFrame(matrix, index=LABELS, columns=LABELS).to_csv(output / "confusion_matrix.csv")
+    fig, ax = plt.subplots(figsize=(6, 5))
+    ConfusionMatrixDisplay(matrix, display_labels=LABELS).plot(ax=ax, cmap="Blues", colorbar=False)
+    ax.set_title("Test: best validation checkpoint")
+    fig.tight_layout()
+    fig.savefig(output / "confusion_matrix.png", dpi=PLOT_DPI)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--dataset", type=Path, default=DATASET_PATH)
+    parser.add_argument("--model", default=MODEL_PATH, help="Hugging Face model ID or local checkpoint")
+    parser.add_argument("--output-root", type=Path, default=OUTPUT_ROOT)
+    parser.add_argument("--run-name", default=RUN_NAME)
+    parser.add_argument("--epochs", type=int, default=EPOCHS)
+    parser.add_argument("--precision", choices=("auto", "bf16", "fp16", "fp32"), default=PRECISION)
+    parser.add_argument("--resume-from-checkpoint", default=RESUME_FROM_CHECKPOINT)
+    parser.add_argument("--show-plots", action="store_true", default=SHOW_PLOTS)
+    options = parser.parse_args()
+    if options.epochs < 1:
+        parser.error("--epochs must be positive")
+    return options
+
+
 def main():
+    options = parse_args()
     set_seed(SEED)
     if EVAL_SAVE_STRATEGY not in {"epoch", "steps"}:
         raise ValueError("EVAL_SAVE_STRATEGY must be epoch or steps")
-    if PRECISION not in {"auto", "bf16", "fp16", "fp32"}:
-        raise ValueError("Invalid PRECISION")
-    output = Path(OUTPUT_ROOT) / (RUN_NAME or datetime.now().strftime("finbert_%Y%m%d_%H%M%S_%f"))
-    if output.exists() and any(output.iterdir()) and RESUME_FROM_CHECKPOINT is None:
+    output = options.output_root / (options.run_name or datetime.now().strftime("finbert_%Y%m%d_%H%M%S_%f"))
+    if output.exists() and any(output.iterdir()) and options.resume_from_checkpoint is None:
         raise ValueError(f"Output directory is not empty: {output}; change RUN_NAME")
+    splits = load_and_split(options.dataset)
     output.mkdir(parents=True, exist_ok=True)
     config = {k: v for k, v in globals().items() if k.isupper() and not k.startswith("_")}
+    config.update(
+        DATASET_PATH=options.dataset.resolve(), MODEL_PATH=options.model, OUTPUT_ROOT=output.parent,
+        RUN_NAME=output.name, EPOCHS=options.epochs, PRECISION=options.precision,
+        RESUME_FROM_CHECKPOINT=options.resume_from_checkpoint, SHOW_PLOTS=options.show_plots,
+        GROUP_BY_LENGTH=True,
+    )
     write_json(output / "run_config.json", config)
     write_json(output / "versions.json", {"torch": torch.__version__,
                                          "transformers": transformers.__version__})
-    splits = load_and_split()
     print(f"Output: {output}")
     for name, part in splits.items():
         part.to_csv(output / f"{name}_split.csv", index=False, encoding=CSV_ENCODING)
         print(f"{name}: {len(part)} | {part[LABEL_COLUMN].value_counts().to_dict()}")
     print("Random grouped split; no publication dates are available in this CSV.")
 
-    tokenizer = AutoTokenizer.from_pretrained(TOKENIZER_PATH)
+    tokenizer = AutoTokenizer.from_pretrained(options.model)
     if MAX_LENGTH > tokenizer.model_max_length:
         raise ValueError("MAX_LENGTH exceeds tokenizer limit")
     # Measure true truncation on TRAIN; never use test metrics for model selection.
@@ -259,7 +316,7 @@ def main():
           f"{np.mean(np.asarray(lengths) > MAX_LENGTH):.2%}")
     datasets = {name: NewsDataset(part, tokenizer) for name, part in splits.items()}
     model = BertForSequenceClassification.from_pretrained(
-        MODEL_PATH, num_labels=len(LABELS),
+        options.model, num_labels=len(LABELS),
         id2label={i: label for i, label in enumerate(LABELS)},
         label2id={label: i for i, label in enumerate(LABELS)},
         ignore_mismatched_sizes=True,
@@ -276,17 +333,17 @@ def main():
         parameter.requires_grad_(True)
     print(f"Trainable parameters: {sum(p.numel() for p in model.parameters() if p.requires_grad):,}")
     cuda = torch.cuda.is_available()
-    precision = PRECISION
+    mps = torch.backends.mps.is_available()
+    precision = options.precision
     if precision == "auto":
         precision = "bf16" if cuda and torch.cuda.is_bf16_supported() else ("fp16" if cuda else "fp32")
-    if not cuda and precision != "fp32":
-        raise ValueError("Set PRECISION='fp32' on CPU")
-    if precision == "bf16" and not torch.cuda.is_bf16_supported():
+    if not (cuda or mps) and precision != "fp32":
+        raise ValueError("Use --precision fp32 on CPU")
+    if cuda and precision == "bf16" and not torch.cuda.is_bf16_supported():
         raise ValueError("This GPU does not support bf16; choose fp16/fp32")
-    print(f"Device: {torch.cuda.get_device_name(0) if cuda else 'CPU'} | precision: {precision}")
     args = TrainingArguments(
         output_dir=str(output / "checkpoints"),
-        num_train_epochs=EPOCHS, learning_rate=LEARNING_RATE,
+        num_train_epochs=options.epochs, learning_rate=LEARNING_RATE,
         per_device_train_batch_size=TRAIN_BATCH_SIZE,
         per_device_eval_batch_size=EVAL_BATCH_SIZE,
         gradient_accumulation_steps=GRADIENT_ACCUMULATION_STEPS,
@@ -303,8 +360,10 @@ def main():
         greater_is_better=True, save_total_limit=SAVE_TOTAL_LIMIT,
         seed=SEED, data_seed=SEED, full_determinism=FULL_DETERMINISM,
         dataloader_num_workers=NUM_WORKERS, dataloader_pin_memory=cuda,
-        report_to="none", disable_tqdm=False,
+        group_by_length=True,
+        report_to="none", disable_tqdm=not sys.stderr.isatty(),
     )
+    print(f"Device: {args.device} | precision: {precision}", flush=True)
     trainer_kwargs = dict(
         model=model, args=args, train_dataset=datasets["train"],
         eval_dataset=datasets["validation"], compute_metrics=compute_metrics,
@@ -323,7 +382,7 @@ def main():
     else:
         trainer = Trainer(**trainer_kwargs)
     try:
-        trainer.train(resume_from_checkpoint=RESUME_FROM_CHECKPOINT)
+        trainer.train(resume_from_checkpoint=options.resume_from_checkpoint)
     except KeyboardInterrupt:
         trainer.save_model(str(output / "interrupted_model"))
         tokenizer.save_pretrained(output / "interrupted_model")
@@ -342,37 +401,10 @@ def main():
         "checkpoint": trainer.state.best_model_checkpoint,
         "validation_macro_f1": trainer.state.best_metric,
     })
-    result = trainer.predict(datasets["test"], metric_key_prefix="test")
-    logits = result.predictions[0] if isinstance(result.predictions, tuple) else result.predictions
-    probabilities = torch.softmax(torch.as_tensor(logits, dtype=torch.float32), dim=-1).numpy()
-    predicted = probabilities.argmax(axis=-1)
-    print("\nTEST: best checkpoint selected by validation macro-F1")
-    print(classification_report(result.label_ids, predicted, labels=range(len(LABELS)),
-                                target_names=LABELS, digits=4, zero_division=0))
     majority = splits["train"][LABEL_COLUMN].mode().iat[0]
-    baseline = np.full(len(result.label_ids), LABELS.index(majority))
-    baseline_f1 = precision_recall_fscore_support(result.label_ids, baseline,
-                   labels=range(len(LABELS)), average="macro", zero_division=0)[2]
-    write_json(output / "test_metrics.json", {**result.metrics,
-        "majority_baseline_accuracy": accuracy_score(result.label_ids, baseline),
-        "majority_baseline_macro_f1": baseline_f1})
-    write_json(output / "test_classification_report.json", classification_report(
-        result.label_ids, predicted, labels=range(len(LABELS)), target_names=LABELS,
-        output_dict=True, zero_division=0))
-    exported = splits["test"].drop(columns="group").copy()
-    exported["predicted_label"] = [LABELS[i] for i in predicted]
-    for i, label in enumerate(LABELS):
-        exported[f"p_{label}"] = probabilities[:, i]
-    exported.to_csv(output / "test_predictions.csv", index=False, encoding=CSV_ENCODING)
-    matrix = confusion_matrix(result.label_ids, predicted, labels=range(len(LABELS)))
-    pd.DataFrame(matrix, index=LABELS, columns=LABELS).to_csv(output / "confusion_matrix.csv")
-    fig, ax = plt.subplots(figsize=(6, 5))
-    ConfusionMatrixDisplay(matrix, display_labels=LABELS).plot(ax=ax, cmap="Blues", colorbar=False)
-    ax.set_title("Test: best validation checkpoint")
-    fig.tight_layout()
-    fig.savefig(output / "confusion_matrix.png", dpi=PLOT_DPI)
+    evaluate_test(trainer, datasets["test"], splits["test"], majority, output)
     print(f"\nBest model: {best_dir}\nCurves and metrics: {output}")
-    if SHOW_PLOTS:
+    if options.show_plots:
         plt.show()
     else:
         plt.close("all")

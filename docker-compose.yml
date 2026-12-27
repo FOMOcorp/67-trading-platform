@@ -1,5 +1,4 @@
-# Все парсеры проекта. Данные складываются на хосте в /opt/67-trading-data,
-# у каждого парсера своя поддиректория.
+# Парсеры пишут в общую PostgreSQL. Lighter также сохраняет CSV.
 # Метрики Prometheus: telegram-parser :9101/metrics, lighter-price-parser :9102/metrics,
 # twitter-parser :9103/metrics,
 # слушают на METRICS_BIND (по умолчанию только 127.0.0.1).
@@ -7,13 +6,39 @@
 #   docker compose up -d --build
 #   docker compose run --rm telegram-parser login   # один раз перед первым запуском
 
+x-postgres-client: &postgres-client
+  DATABASE_URL: postgresql://postgres:5432
+  PGDATABASE: ${POSTGRES_DB:-trading}
+  PGUSER: ${POSTGRES_USER:-trading}
+  PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+
 services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-trading}
+      POSTGRES_USER: ${POSTGRES_USER:-trading}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'pg_isready -h 127.0.0.1 -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"'
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
   telegram-parser:
     build: ./telegram-parser
     image: telegram-parser
     container_name: telegram-parser
-    env_file: ./telegram-parser/.env
+    env_file:
+      - path: ./telegram-parser/.env
+        required: false
     environment:
+      <<: *postgres-client
       TG_SESSION_PATH: /app/session/telegram.session
       DB_PATH: /app/data/messages.db
       METRICS_PORT: 9101
@@ -23,6 +48,9 @@ services:
       - ${TG_SESSION_DIR:-/opt/67-trading-secrets/telegram-parser}:/app/session
     ports:
       - "${METRICS_BIND:-127.0.0.1}:9101:9101"
+    depends_on:
+      postgres:
+        condition: service_healthy
     restart: unless-stopped
 
   lighter-price-parser:
@@ -32,24 +60,75 @@ services:
     # все рынки; только нужные: добавьте "-s", "ETH", "BTC"
     command: ["--csv", "/app/data/prices.csv", "--quiet", "--metrics-port", "9102"]
     environment:
+      <<: *postgres-client
       # тот же прокси, что у telegram-parser; пусто — без прокси
       PROXY_URL: ${PROXY_URL:-}
     volumes:
       - /opt/67-trading-data/lighter:/app/data
     ports:
       - "${METRICS_BIND:-127.0.0.1}:9102:9102"
+    depends_on:
+      postgres:
+        condition: service_healthy
     restart: unless-stopped
 
   twitter-parser:
     build: ./twitter-parser
     image: twitter-parser
     container_name: twitter-parser
-    env_file: ./twitter-parser/.env
+    env_file:
+      - path: ./twitter-parser/.env
+        required: false
     environment:
+      <<: *postgres-client
       DB_PATH: /app/data/tweets.db
       METRICS_PORT: 9103
     volumes:
       - /opt/67-trading-data/twitter-parser:/app/data
     ports:
       - "${METRICS_BIND:-127.0.0.1}:9103:9103"
+    depends_on:
+      postgres:
+        condition: service_healthy
     restart: unless-stopped
+
+  news-features:
+    profiles: [ml]
+    build:
+      context: ./news-features
+      additional_contexts:
+        checkpoint: ${NEWS_MODEL_DIR:-./ml_tasks/results/crypto_bert/finbert_full_labels/best_model}
+    environment:
+      <<: *postgres-client
+      NEWS_BATCH_SIZE: ${NEWS_BATCH_SIZE:-32}
+      NEWS_MODEL_VERSION: ${NEWS_MODEL_VERSION:-finbert_full_labels}
+    ports:
+      - "${NEWS_FEATURES_BIND:-127.0.0.1}:8001:8001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  catboost-api:
+    profiles: [ml]
+    build:
+      context: ./catboost-api
+      additional_contexts:
+        checkpoint: ${CATBOOST_ARTIFACT_DIR:-./ml_tasks/results/btc_catboost_15m_log_returns_news}
+    environment:
+      <<: *postgres-client
+      CATBOOST_NEWS_URL: http://news-features:8001
+      CATBOOST_JWT_SECRET: ${CATBOOST_JWT_SECRET:-}
+      CATBOOST_ADMIN_PASSWORD: ${CATBOOST_ADMIN_PASSWORD:-}
+      CATBOOST_VIEWER_PASSWORD: ${CATBOOST_VIEWER_PASSWORD:-}
+    ports:
+      - "${CATBOOST_BIND:-127.0.0.1}:8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      news-features:
+        condition: service_started
+    restart: unless-stopped
+
+volumes:
+  postgres_data:

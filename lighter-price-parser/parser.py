@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["websockets>=15.0", "python-socks[asyncio]>=2.5", "prometheus-client>=0.20"]
+# dependencies = ["websockets>=15.0", "python-socks[asyncio]>=2.5", "prometheus-client>=0.20", "psycopg[binary]>=3.2,<4"]
 # ///
 
 """
@@ -33,9 +33,12 @@ from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import urlsplit
 
+import psycopg
 import websockets
 from prometheus_client import Counter, Gauge, start_http_server
 from websockets.exceptions import InvalidStatus, WebSocketException
+
+import price_storage
 
 # метрики Prometheus, отдаются при --metrics-port
 WS_CONNECTED = Gauge("lighter_ws_connected", "1, если WebSocket подключён")
@@ -43,7 +46,7 @@ RECONNECTS = Counter(
     "lighter_reconnects_total", "Переподключения по причинам", ["reason"]
 )
 FRAMES = Counter("lighter_frames_received_total", "Сообщения, полученные от сервера")
-ROWS = Counter("lighter_rows_written_total", "Изменения цен (строки вывода и CSV)")
+ROWS = Counter("lighter_rows_written_total", "Обработанные изменения цен")
 LAST_UPDATE = Gauge(
     "lighter_last_update_timestamp_seconds", "Время последнего изменения цены (unix)"
 )
@@ -66,15 +69,7 @@ CSV_FIELDS = [
     "ts_utc",
     "symbol",
     "market_id",
-    "mark_price",
-    "index_price",
-    "last_trade_price",
-    "best_bid_price",
-    "best_ask_price",
-    "mid_price",
-    "current_funding_rate",
-    "daily_price_change",
-    "daily_quote_token_volume",
+    *price_storage.QUOTE_FIELDS,
 ]
 
 # по этим полям определяем, что цена изменилась
@@ -180,7 +175,8 @@ def log(text: str) -> None:
 
 async def stream(args) -> int:
     """Возвращает код выхода процесса."""
-    url = WS_URLS["testnet" if args.testnet else "mainnet"]
+    network = "testnet" if args.testnet else "mainnet"
+    url = WS_URLS[network]
     if args.readonly:
         url += "?readonly=true"
 
@@ -198,7 +194,11 @@ async def stream(args) -> int:
         CSV_SIZE.set_function(lambda: os.path.getsize(args.csv))
 
     backoff = 1
+    db = None
     try:
+        if args.database_url:
+            db = await price_storage.connect(args.database_url)
+            log("PostgreSQL: lighter.prices")
         while True:
             try:
                 async with websockets.connect(
@@ -241,6 +241,7 @@ async def stream(args) -> int:
 
                             got_stats.set()
                             ts = now_iso()
+                            changed = []
                             for s in stats:
                                 symbol = str(s["symbol"]).upper()
                                 if wanted and symbol not in wanted:
@@ -250,6 +251,11 @@ async def stream(args) -> int:
                                 if last_seen.get(symbol) == key:
                                     continue  # цены не менялись
                                 last_seen[symbol] = key
+                                changed.append(s)
+
+                            if db is not None and changed:
+                                await price_storage.save_prices(db, network, ts, changed)
+                            for s in changed:
                                 ROWS.inc()
                                 LAST_UPDATE.set_to_current_time()
                                 MARKETS.set(len(last_seen))
@@ -288,7 +294,11 @@ async def stream(args) -> int:
                 log(f"connection lost: {e!r}; reconnect in {backoff}s")
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, MAX_BACKOFF)
+    except psycopg.Error as error:
+        raise FatalError("Не удалось записать котировки в PostgreSQL или подключиться к базе.") from error
     finally:
+        if db is not None:
+            await db.close()
         if csv_file:
             csv_file.close()
 
@@ -301,6 +311,11 @@ def build_parser() -> argparse.ArgumentParser:
         "-s", "--symbols", nargs="+", help="фильтр по символам, например ETH BTC SOL"
     )
     p.add_argument("--csv", help="дописывать изменения цен в CSV-файл")
+    p.add_argument(
+        "--database-url",
+        default=os.environ.get("DATABASE_URL", "").strip() or None,
+        help="строка подключения PostgreSQL (по умолчанию из DATABASE_URL)",
+    )
     p.add_argument("--once", action="store_true", help="получить один снимок и выйти")
     p.add_argument("--testnet", action="store_true", help="использовать testnet")
     p.add_argument(

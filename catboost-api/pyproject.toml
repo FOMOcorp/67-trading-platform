@@ -1,0 +1,36 @@
+[project]
+name = "catboost-api"
+version = "0.1.0"
+description = "Прогноз доходности BTCUSDT по рынку и новостям"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "alembic>=1.15,<2",
+    "catboost==1.2.10",
+    "fastapi>=0.115,<1",
+    "httpx>=0.27,<1",
+    "numpy==2.2.6",
+    "psycopg[binary]>=3.2,<4",
+    "pydantic>=2.10,<3",
+    "pyjwt>=2.10,<3",
+    "python-multipart>=0.0.22,<1",
+    "sqlalchemy>=2.0,<3",
+    "uvicorn>=0.34,<1",
+]
+
+[dependency-groups]
+dev = ["mypy>=1.15,<3", "pytest>=8,<10", "ruff>=0.11,<1"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.mypy]
+strict = true
+files = ["prediction_api", "migrations", "tests"]
+
+[[tool.mypy.overrides]]
+module = "catboost.*"
+ignore_missing_imports = true

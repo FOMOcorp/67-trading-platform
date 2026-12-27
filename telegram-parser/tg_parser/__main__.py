@@ -2,7 +2,7 @@
 Парсер новых сообщений из Telegram-каналов и групп, которые лежат в папке (по умолчанию crypto).
 
 Работает через user API (MTProto, Telethon) от имени вашего аккаунта
-и пишет сообщения в локальную SQLite.
+и пишет сообщения в SQLite или PostgreSQL.
 
 Команды:
     python -m tg_parser login      # один раз: вход по номеру и коду
@@ -15,6 +15,7 @@ import asyncio
 import logging
 import sys
 
+import psycopg
 from telethon import TelegramClient, events
 from telethon.tl.types import MessageService
 
@@ -95,11 +96,15 @@ async def cmd_channels(cfg: Config) -> None:
 
 
 async def cmd_run(cfg: Config) -> None:
-    storage = Storage(cfg.db_path)
     client = await connect_authorized(cfg)
+    try:
+        storage = Storage(cfg.db_path, cfg.database_url)
+    except BaseException:
+        await client.disconnect()
+        raise
     chats: dict[int, object] = {}
     if cfg.metrics_port:
-        metrics.start(cfg.metrics_port, cfg.db_path, client.is_connected)
+        metrics.start(cfg.metrics_port, None if cfg.database_url else cfg.db_path, client.is_connected)
         log.info("метрики: http://0.0.0.0:%d/metrics", cfg.metrics_port)
 
     async def refresh_chats() -> None:
@@ -123,7 +128,12 @@ async def cmd_run(cfg: Config) -> None:
 
     @client.on(events.NewMessage(func=lambda e: e.chat_id in chats))
     async def on_new_message(event):
-        save(event.message, "live")
+        try:
+            save(event.message, "live")
+        except psycopg.OperationalError:
+            metrics.ERRORS.labels(stage="postgres").inc()
+            log.exception("PostgreSQL недоступен. При следующем запуске доберём сообщения из истории.")
+            await client.disconnect()
 
     async def catch_up() -> None:
         # добираем то, что пришло, пока парсер был выключен
@@ -152,7 +162,8 @@ async def cmd_run(cfg: Config) -> None:
         if not chats:
             log.warning("в папке %r нет каналов и групп, жду, пока они появятся", cfg.folder)
         await catch_up()
-        log.info("слушаю новые сообщения из %d чатов, база: %s", len(chats), cfg.db_path)
+        log.info("слушаю новые сообщения из %d чатов, база: %s",
+                 len(chats), "PostgreSQL" if cfg.database_url else cfg.db_path)
         tasks = [asyncio.create_task(refresh_loop())]
         if cfg.history_days:
             tasks.append(asyncio.create_task(
